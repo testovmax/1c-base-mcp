@@ -1,0 +1,5 @@
+mcp
+pywin32
+requests
+starlette
+uvicorn

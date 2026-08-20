@@ -1,0 +1,18 @@
+.tools/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+
+# Локальные секреты и переопределения
+.env
+.env.*
+!.env.example
+*.local.py
+
+# IDE и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
