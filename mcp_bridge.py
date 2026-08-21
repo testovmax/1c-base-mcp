@@ -15,24 +15,29 @@ HTTP-сервер, добавляя заголовок авторизации.
 """
 
 import json
-import os
 import sys
 
 import requests
 
-URL = (
-    sys.argv[1]
-    if len(sys.argv) > 1
-    else os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8765/mcp")
-)
-TOKEN = sys.argv[2] if len(sys.argv) > 2 else os.getenv("MCP_AUTH_TOKEN", "")
+# На Windows stdin/stdout по умолчанию в cp1251 - кириллица в именах
+# объектов 1С бьётся в обе стороны. Принудительно ставим UTF-8.
+try:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+URL = sys.argv[1] if len(sys.argv) > 1 else "http://172.20.0.12:8765/mcp"
+TOKEN = sys.argv[2] if len(sys.argv) > 2 else ""
 
 HEADERS = {
     "X-Auth-Token": TOKEN,
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
-    "Host": "localhost",
 }
+
+INIT_MESSAGE = None      # запрос initialize - для переустановки сессии
 
 session = requests.Session()
 session.trust_env = False          # игнорируем системный прокси: адрес внутренний
@@ -62,9 +67,6 @@ def parse_response(resp):
 
 
 def main():
-    if not TOKEN:
-        log("не задан токен: передай второй аргумент или MCP_AUTH_TOKEN")
-        sys.exit(2)
     log(f"старт, сервер: {URL}")
     for line in sys.stdin:
         line = line.strip()
@@ -79,6 +81,8 @@ def main():
         # Версию протокола берём из запроса клиента - так она заведомо
         # совпадает с той, что ждёт сервер (иначе он отвечает 421).
         if message.get("method") == "initialize":
+            global INIT_MESSAGE
+            INIT_MESSAGE = line          # пригодится для восстановления сессии
             ver = (message.get("params") or {}).get("protocolVersion")
             if ver:
                 HEADERS["MCP-Protocol-Version"] = ver
@@ -102,20 +106,33 @@ def main():
             HEADERS["mcp-session-id"] = sid
             log(f"сессия установлена: {sid}")
 
-        # 421 = сервер потерял/не принял сессию. Сбрасываем её и повторяем -
-        # так мостик сам переживает перезапуск сервера.
-        if resp.status_code == 421:
-            log("421: сессия не принята, сбрасываю и повторяю запрос")
+        # Сервер перезапустили - наша сессия умерла. Он отвечает 404/400/421
+        # (в зависимости от версии). Сбрасываем сессию, заново здороваемся
+        # и повторяем запрос: клиент этого даже не замечает.
+        if resp.status_code in (400, 404, 421):
+            log(f"{resp.status_code}: сессия недействительна, переустанавливаю")
             HEADERS.pop("mcp-session-id", None)
             try:
+                if INIT_MESSAGE and message.get("method") != "initialize":
+                    r0 = session.post(URL, data=INIT_MESSAGE.encode("utf-8"),
+                                      headers=HEADERS, timeout=120)
+                    sid = r0.headers.get("mcp-session-id")
+                    if sid:
+                        HEADERS["mcp-session-id"] = sid
+                    # подтверждаем готовность, иначе сервер не примет вызовы
+                    session.post(URL, headers=HEADERS, timeout=60,
+                                 data=json.dumps(
+                                     {"jsonrpc": "2.0",
+                                      "method": "notifications/initialized"}
+                                 ).encode("utf-8"))
                 resp = session.post(URL, data=line.encode("utf-8"),
                                     headers=HEADERS, timeout=300)
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
                     HEADERS["mcp-session-id"] = sid
-                    log(f"сессия переустановлена: {sid}")
+                log(f"сессия восстановлена, повтор дал {resp.status_code}")
             except Exception as e:
-                log(f"повтор не удался: {e}")
+                log(f"восстановление не удалось: {e}")
 
         if resp.status_code >= 400:
             log(f"HTTP {resp.status_code}: {resp.text[:300]}")
