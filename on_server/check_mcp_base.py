@@ -5,6 +5,7 @@
     python check_mcp_base.py http://СЕРВЕР:8765 ТОКЕН
 """
 import json
+import os
 import sys
 
 import requests
@@ -12,20 +13,20 @@ import requests
 base = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://localhost:8765"
 url = base + "/mcp"
 
-# Токен: из аргумента, а если не задан - берём из base_config.py рядом со скриптом.
-# Так надёжнее: не надо набирать длинную строку руками.
+# Токен: аргумент, MCP_AUTH_TOKEN или .env через base_config.py.
 if len(sys.argv) > 2:
     token = sys.argv[2]
 else:
-    try:
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import base_config
-        token = base_config.AUTH_TOKEN
-        print("Токен взят из base_config.py")
-    except Exception as e:
-        print(f"[FAIL] Токен не задан и не прочитался из base_config.py: {e}")
-        sys.exit(1)
+    token = os.getenv("MCP_AUTH_TOKEN", "")
+    if not token:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import base_config
+            token = base_config.AUTH_TOKEN
+            print("Токен взят из окружения / .env")
+        except Exception as e:
+            print(f"[FAIL] Токен не задан и не прочитался из base_config.py: {e}")
+            sys.exit(1)
 
 if not token:
     print("[FAIL] Токен пуст. Передай его аргументом или через MCP_AUTH_TOKEN.")

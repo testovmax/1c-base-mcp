@@ -1,23 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-mcp_base_server.py - MCP-сервер для работы с ДЕМО-базой 1С через COM.
+mcp_base_server.py - MCP-сервер работы с ДЕМО-базой 1С через COM.
 
-Инструменты для Claude Code:
-  - list_metadata      : какие справочники/документы есть в конфигурации
-  - describe_object    : реквизиты и табличные части объекта
-  - run_query          : выполнить запрос на языке запросов 1С (только чтение)
-  - create_element     : создать элемент справочника
-  - create_document    : создать документ (с табличными частями, опц. провести)
-  - count_data         : сколько элементов/документов уже есть
-  - execute_code       : выполнить произвольный код 1С (нужна runner.epf)
+Экономичная версия: короткие описания инструментов, фильтры и пагинация
+вместо больших выгрузок, обрезка длинных значений. Контекст агента
+тратится на задачу, а не на простыни списков.
 
-СЕТЕВОЙ РЕЖИМ: сервер запускается НА СЕРВЕРЕ 1С и отдаёт инструменты
-по HTTP. Разработчики подключаются по URL - у них ничего не ставится.
-
-Запуск (32-битным Python, т.к. коннектор 32-битный):
+Запуск (32-битным Python, т.к. COM-коннектор 32-битный):
     C:\\Python312-32\\python.exe C:\\1c-mcp\\mcp_base_server.py
-
-Требует: pywin32, mcp, uvicorn, зарегистрированный V83.COMConnector.
 """
 
 import json
@@ -31,13 +21,29 @@ import base_config as cfg
 
 mcp = FastMCP("1c-base")
 
+# -- Лимиты вывода (можно переопределить в base_config.py) --------------------
+MAX_ROWS = getattr(cfg, "MAX_ROWS", 50)        # строк в ответе запроса
+MAX_ITEMS = getattr(cfg, "MAX_ITEMS", 40)      # элементов в списках
+MAX_CELL = getattr(cfg, "MAX_CELL", 60)        # символов в одной ячейке
+MAX_CHARS = getattr(cfg, "MAX_CHARS", 4000)    # символов во всём ответе
+
 _local = threading.local()
 _lock = threading.Lock()
 
+_KINDS = {
+    "Справочники": "Catalogs",
+    "Документы": "Documents",
+    "РегистрыСведений": "InformationRegisters",
+    "РегистрыНакопления": "AccumulationRegisters",
+    "Перечисления": "Enums",
+    "ПланыВидовХарактеристик": "ChartsOfCharacteristicTypes",
+    "Обработки": "DataProcessors",
+    "Отчеты": "Reports",
+}
+
 
 def get_conn():
-    """Подключение к базе. COM требует своей инициализации в каждом потоке,
-    поэтому соединение храним per-thread."""
+    """Соединение с базой. COM требует инициализации в каждом потоке."""
     conn = getattr(_local, "conn", None)
     if conn is None:
         with _lock:
@@ -49,165 +55,221 @@ def get_conn():
 
 
 def _guard_write():
-    """Проверка режима только-чтение перед изменением данных."""
     if getattr(cfg, "READONLY", False):
         raise PermissionError("Сервер в режиме только чтение (READONLY=True).")
 
 
-def _fmt(value):
-    """Приводим значение 1С к читаемому для Claude виду."""
+def _cut(text, limit=MAX_CHARS):
+    """Обрезаем длинный ответ, честно предупреждая об этом."""
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[обрезано, всего {len(text)} символов]"
+
+
+def _fmt(value, limit=MAX_CELL):
+    """Значение 1С -> короткая строка."""
     if value is None:
-        return None
+        return ""
+    if isinstance(value, bool):
+        return "Да" if value else "Нет"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if not isinstance(value, str):
+        try:
+            value = str(get_conn().String(value))
+        except Exception:
+            try:
+                value = str(value)
+            except Exception:
+                return "?"
+    value = value.strip()
+    return value if len(value) <= limit else value[:limit] + "…"
+
+
+_PREFIX = {
+    "Справочник": "Спр.",
+    "Документ": "Док.",
+    "Перечисление": "Перечисл.",
+    "ПланВидовХарактеристик": "ПВХ.",
+    "БизнесПроцесс": "БП.",
+    "Задача": "Задача.",
+}
+
+
+def _type_str(type_description):
+    """Типы реквизита короткой строкой.
+
+    Для ссылочных типов даём ИМЯ объекта (Спр.Номенклатура), а не синоним:
+    агенту нужно имя, чтобы писать код и запросы.
+    """
     try:
-        # Ссылки и перечисления -> строковое представление
-        if hasattr(value, "Metadata"):
-            return str(value)
+        conn = get_conn()
+        names = []
+        for tp in type_description.Types():
+            name = None
+            # Ссылочные типы: достаём имя объекта из метаданных
+            try:
+                meta = conn.Metadata.FindByType(tp)
+                if meta is not None:
+                    full = str(meta.FullName())          # "Справочник.Номенклатура"
+                    kind, _, obj = full.partition(".")
+                    name = _PREFIX.get(kind, kind + ".") + obj
+            except Exception:
+                pass
+            if not name:
+                # Примитивные типы: Строка, Число, Дата, Булево
+                try:
+                    name = str(conn.String(tp))
+                except Exception:
+                    name = "?"
+            names.append(name)
+        return "/".join(names) if names else "?"
     except Exception:
-        pass
-    return str(value)
+        return "?"
+
+
+def _meta_collection(kind):
+    prop = _KINDS.get(kind)
+    if not prop:
+        raise ValueError(f"kind: {', '.join(_KINDS)}")
+    return getattr(get_conn().Metadata, prop)
 
 
 @mcp.tool()
-def list_metadata(kind: str = "Справочники") -> str:
-    """Список объектов метаданных демо-базы.
+def list_metadata(kind: str = "Справочники", filter: str = "",
+                  limit: int = MAX_ITEMS) -> str:
+    """Найти объекты метаданных по подстроке имени.
 
-    Args:
-        kind: "Справочники", "Документы", "РегистрыСведений",
-              "РегистрыНакопления", "ПланыВидовХарактеристик", "Перечисления".
-
-    Returns:
-        Имена объектов указанного вида, по одному в строке.
+    kind: Справочники|Документы|РегистрыСведений|РегистрыНакопления|
+          Перечисления|ПланыВидовХарактеристик|Обработки|Отчеты
+    filter: часть имени, например "Контраг". Пусто - первые limit имён.
     """
-    mapping = {
-        "Справочники": "Catalogs",
-        "Документы": "Documents",
-        "РегистрыСведений": "InformationRegisters",
-        "РегистрыНакопления": "AccumulationRegisters",
-        "ПланыВидовХарактеристик": "ChartsOfCharacteristicTypes",
-        "Перечисления": "Enums",
-    }
-    prop = mapping.get(kind)
-    if not prop:
-        return f"Неизвестный вид «{kind}». Доступно: {', '.join(mapping)}"
     try:
-        coll = getattr(get_conn().Metadata, prop)
-        names = [coll.Get(i).Name for i in range(coll.Count())]
+        coll = _meta_collection(kind)
     except Exception as e:
-        return f"Ошибка чтения метаданных: {e}"
-    return f"{kind} ({len(names)}):\n" + "\n".join(names)
+        return f"Ошибка: {e}"
+    names = [coll.Get(i).Name for i in range(coll.Count())]
+    total = len(names)
+    if filter:
+        low = filter.lower()
+        names = [n for n in names if low in n.lower()]
+    shown = names[:limit]
+    head = f"{kind}: всего {total}"
+    if filter:
+        head += f", по «{filter}» найдено {len(names)}"
+    if len(names) > limit:
+        head += f", показаны первые {limit}"
+    return _cut(head + "\n" + "\n".join(shown))
 
 
 @mcp.tool()
-def describe_object(kind: str, name: str) -> str:
-    """Структура объекта: реквизиты, типы, табличные части.
+def describe_object(kind: str, name: str, filter: str = "",
+                    tables: bool = False) -> str:
+    """Реквизиты объекта (имя : тип). Вызывать перед созданием данных.
 
-    Вызывай ПЕРЕД созданием данных, чтобы знать реальные имена реквизитов.
-
-    Args:
-        kind: "Справочник" или "Документ".
-        name: имя объекта, например "Номенклатура" или "РеализацияТоваров".
+    kind: Справочник|Документ|РегистрСведений|РегистрНакопления
+    filter: только реквизиты с этой подстрокой в имени.
+    tables: True - раскрыть состав табличных частей.
     """
-    prop = {"Справочник": "Catalogs", "Документ": "Documents"}.get(kind)
+    prop = {"Справочник": "Catalogs", "Документ": "Documents",
+            "РегистрСведений": "InformationRegisters",
+            "РегистрНакопления": "AccumulationRegisters"}.get(kind)
     if not prop:
-        return 'kind должен быть "Справочник" или "Документ".'
+        return "kind: Справочник|Документ|РегистрСведений|РегистрНакопления"
     try:
         meta = getattr(get_conn().Metadata, prop).Find(name)
         if meta is None:
-            return f"{kind} «{name}» не найден."
-        out = [f"{kind}.{name} — {meta.Synonym or meta.Name}", "", "Реквизиты:"]
+            return f"{kind} «{name}» не найден (проверь через list_metadata)."
+        out = [f"{kind}.{name}"]
+
         attrs = meta.Attributes
+        rows = []
         for i in range(attrs.Count()):
             a = attrs.Get(i)
-            out.append(f"  {a.Name} : {a.Type}")
+            if filter and filter.lower() not in a.Name.lower():
+                continue
+            rows.append(f"{a.Name} : {_type_str(a.Type)}")
+        out.append(f"Реквизиты ({len(rows)} из {attrs.Count()}):" if filter
+                   else f"Реквизиты ({attrs.Count()}):")
+        cap = MAX_ITEMS * 2
+        out.extend(rows[:cap])
+        if len(rows) > cap:
+            out.append(f"...ещё {len(rows) - cap}, уточни filter")
+
         ts = meta.TabularSections
-        if ts.Count():
-            out.append("")
-            out.append("Табличные части:")
+        if ts.Count() and not tables:
+            tnames = [ts.Get(i).Name for i in range(ts.Count())]
+            out.append("Табличные части: " + ", ".join(tnames)
+                       + " (tables=True - состав)")
+        elif ts.Count():
             for i in range(ts.Count()):
                 t = ts.Get(i)
-                out.append(f"  {t.Name}:")
+                out.append(f"ТЧ {t.Name}:")
                 ta = t.Attributes
                 for j in range(ta.Count()):
                     x = ta.Get(j)
-                    out.append(f"    {x.Name} : {x.Type}")
+                    out.append(f"  {x.Name} : {_type_str(x.Type)}")
     except Exception as e:
         return f"Ошибка: {e}"
-    return "\n".join(out)
+    return _cut("\n".join(out))
 
 
 @mcp.tool()
-def run_query(query_text: str, limit: int = 50) -> str:
-    """Выполнить запрос на языке запросов 1С (ЧТЕНИЕ, ничего не меняет).
+def run_query(query_text: str, limit: int = 20) -> str:
+    """Запрос на языке 1С (только чтение). Результат - таблица TSV.
 
-    Используй для проверки, что данные создались правильно.
-
-    Args:
-        query_text: текст запроса, например
-                    "ВЫБРАТЬ Ссылка, Наименование ИЗ Справочник.Номенклатура".
-        limit: сколько строк вернуть (максимум из настроек).
+    Выбирай только нужные поля: "ВЫБРАТЬ *" съедает контекст.
     """
-    limit = min(limit, cfg.MAX_ROWS)
+    limit = min(limit, MAX_ROWS)
     try:
         conn = get_conn()
         q = conn.NewObject("Query")
         q.Text = query_text
-        sel = q.Execute().Choose()
-        cols = None
+        result = q.Execute()
+        cols = [result.Columns.Get(i).Name for i in range(result.Columns.Count())]
+        sel = result.Choose()
         rows = []
-        while sel.Next() and len(rows) < limit:
-            if cols is None:
-                cols = [sel.Metadata.Columns.Get(i).Name
-                        for i in range(sel.Metadata.Columns.Count())]
+        more = False
+        while sel.Next():
+            if len(rows) >= limit:
+                more = True
+                break
             rows.append([_fmt(getattr(sel, c)) for c in cols])
     except Exception as e:
         return f"Ошибка запроса: {e}"
     if not rows:
-        return "Запрос вернул 0 строк."
-    head = " | ".join(cols)
-    body = "\n".join(" | ".join("" if v is None else v for v in r) for r in rows)
-    return f"Строк: {len(rows)}\n\n{head}\n{'-' * len(head)}\n{body}"
+        return "0 строк."
+    body = "\t".join(cols) + "\n" + "\n".join("\t".join(r) for r in rows)
+    tail = f"\n[показано {len(rows)}, есть ещё]" if more else ""
+    return _cut(body + tail)
 
 
 @mcp.tool()
-def create_element(catalog: str, fields: str, folder: bool = False) -> str:
-    """Создать элемент справочника в демо-базе.
-
-    Args:
-        catalog: имя справочника, например "Номенклатура".
-        fields: JSON с реквизитами, например
-                {"Наименование": "Диск R16", "Артикул": "D-16"}.
-                Ссылочные реквизиты указывай строкой-наименованием -
-                сервер найдёт объект по наименованию сам.
-        folder: True - создать группу, False - элемент.
-
-    Returns:
-        Представление созданного объекта или текст ошибки.
-    """
-    try:
-        _guard_write()
-        data = json.loads(fields)
-    except Exception as e:
-        return f"fields должен быть корректным JSON: {e}"
+def count_data(kind: str, name: str, condition: str = "") -> str:
+    """Количество записей. condition - условие ГДЕ без слова ГДЕ."""
+    table = {"Справочник": "Справочник", "Документ": "Документ"}.get(kind)
+    if not table:
+        return 'kind: "Справочник" или "Документ"'
+    where = f" ГДЕ {condition}" if condition else ""
     try:
         conn = get_conn()
-        mgr = getattr(conn.Catalogs, catalog)
-        obj = mgr.CreateFolder() if folder else mgr.CreateItem()
-        for key, value in data.items():
-            _set_attr(conn, obj, key, value, catalog)
-        obj.Write()
-        return f"Создано: {catalog}.{obj.Наименование if hasattr(obj, 'Наименование') else obj}"
+        q = conn.NewObject("Query")
+        q.Text = f"ВЫБРАТЬ КОЛИЧЕСТВО(*) КАК Всего ИЗ {table}.{name}{where}"
+        sel = q.Execute().Choose()
+        sel.Next()
+        return str(sel.Всего)
     except Exception as e:
-        return f"Ошибка создания: {e}"
+        return f"Ошибка: {e}"
 
 
-def _set_attr(conn, obj, key, value, owner_name=""):
+def _set_attr(conn, obj, key, value):
     """Проставить реквизит; строку для ссылочного типа ищем по наименованию."""
-    current = None
     try:
         current = getattr(obj, key)
     except Exception:
-        raise ValueError(f"Нет реквизита «{key}» (проверь через describe_object)")
-    # Если реквизит ссылочный, а передали строку - пробуем найти по имени
+        raise ValueError(f"нет реквизита «{key}» (см. describe_object)")
     if isinstance(value, str) and current is not None and hasattr(current, "Metadata"):
         try:
             meta_name = current.Metadata().Name
@@ -221,24 +283,44 @@ def _set_attr(conn, obj, key, value, owner_name=""):
 
 
 @mcp.tool()
+def create_element(catalog: str, fields: str, folder: bool = False) -> str:
+    """Создать элемент справочника.
+
+    fields: JSON реквизитов, ссылочные - строкой-наименованием.
+            {"Наименование": "Диск R16", "Артикул": "D-16"}
+    """
+    try:
+        _guard_write()
+        data = json.loads(fields)
+    except Exception as e:
+        return f"Ошибка: {e}"
+    try:
+        conn = get_conn()
+        mgr = getattr(conn.Catalogs, catalog)
+        obj = mgr.CreateFolder() if folder else mgr.CreateItem()
+        for key, value in data.items():
+            _set_attr(conn, obj, key, value)
+        obj.Write()
+        return f"OK {catalog}: {_fmt(obj.Ref)}"
+    except Exception as e:
+        return f"Ошибка создания: {e}"
+
+
+@mcp.tool()
 def create_document(document: str, header: str, tables: str = "{}",
                     post: bool = False) -> str:
-    """Создать документ в демо-базе.
+    """Создать документ.
 
-    Args:
-        document: имя документа, например "ПоступлениеТоваров".
-        header: JSON реквизитов шапки, например
-                {"Дата": "2026-01-15", "Контрагент": "ООО Ромашка"}.
-        tables: JSON табличных частей, например
-                {"Товары": [{"Номенклатура": "Диск R16", "Количество": 4}]}.
-        post: True - провести документ, False - только записать.
+    header: JSON шапки, дата строкой "2026-01-15".
+    tables: JSON табличных частей {"Товары": [{"Номенклатура": "Диск"}]}
+    post: True - провести.
     """
     try:
         _guard_write()
         head = json.loads(header)
         tabs = json.loads(tables) if tables else {}
     except Exception as e:
-        return f"header/tables должны быть корректным JSON: {e}"
+        return f"Ошибка: {e}"
     try:
         conn = get_conn()
         doc = getattr(conn.Documents, document).CreateDocument()
@@ -246,66 +328,44 @@ def create_document(document: str, header: str, tables: str = "{}",
             if key == "Дата" and isinstance(value, str):
                 doc.Дата = conn.NewObject("Date", *[int(p) for p in value.split("-")])
                 continue
-            _set_attr(conn, doc, key, value, document)
+            _set_attr(conn, doc, key, value)
         for tname, rows in tabs.items():
             ts = getattr(doc, tname)
             for row_data in rows:
                 row = ts.Add()
                 for key, value in row_data.items():
-                    _set_attr(conn, row, key, value, document)
+                    _set_attr(conn, row, key, value)
         if post:
             doc.Write(conn.NewObject("DocumentWriteMode").Posting)
         else:
             doc.Write()
-        return f"Создан документ {document} № {doc.Номер} от {doc.Дата}" + (
-            " (проведён)" if post else " (записан без проведения)")
+        return f"OK {document} №{doc.Номер}" + (" (проведён)" if post else "")
     except Exception as e:
         return f"Ошибка создания документа: {e}"
 
 
 @mcp.tool()
-def count_data(kind: str, name: str) -> str:
-    """Сколько записей уже есть в справочнике или документе.
+def execute_code(code: str, in_transaction: bool = False) -> str:
+    """Выполнить код 1С (нужна runner.epf). Для массовых операций.
 
-    Args:
-        kind: "Справочник" или "Документ".
-        name: имя объекта.
-    """
-    table = {"Справочник": "Справочник", "Документ": "Документ"}.get(kind)
-    if not table:
-        return 'kind должен быть "Справочник" или "Документ".'
-    return run_query(
-        f"ВЫБРАТЬ КОЛИЧЕСТВО(*) КАК Всего ИЗ {table}.{name}", limit=1)
-
-
-@mcp.tool()
-def execute_code(code: str) -> str:
-    """Выполнить произвольный код на встроенном языке 1С в демо-базе.
-
-    Используй, когда штатных инструментов не хватает: сложные алгоритмы,
-    массовое заполнение циклами, проведение цепочками документов.
-    Требует подключённой обработки runner.epf.
-
-    Args:
-        code: текст кода 1С. Результат верни через переменную Результат,
-              например: Результат = "готово";
+    Результат вернуть через переменную Результат.
+    in_transaction: True - при ошибке всё откатится.
     """
     import os
     if getattr(cfg, "READONLY", False):
         return "Сервер в режиме только чтение (READONLY=True)."
     if not os.path.isfile(cfg.RUNNER_EPF):
-        return (f"Обработка-исполнитель не найдена: {cfg.RUNNER_EPF}\n"
-                "Собери runner.epf по инструкции (RUNNER_1C.md) и положи туда, "
-                "либо пользуйся create_element / create_document / run_query.")
+        return (f"runner.epf не найдена: {cfg.RUNNER_EPF}. "
+                "Собери её или используй create_element/create_document.")
     try:
         conn = get_conn()
         processor = conn.ExternalDataProcessors.Create(cfg.RUNNER_EPF, False)
-        return str(processor.ВыполнитьКод(code))
+        return _cut(str(processor.ВыполнитьКод(code, in_transaction)))
     except Exception as e:
-        return f"Ошибка выполнения кода: {e}"
+        return f"Ошибка выполнения: {e}"
 
 
-# --- Сетевой запуск: HTTP + проверка токена и IP ----------------------------
+# --- Сетевой запуск: HTTP + токен и IP-фильтр -------------------------------
 def _build_app():
     from starlette.applications import Starlette
     from starlette.middleware.base import BaseHTTPMiddleware
@@ -313,11 +373,9 @@ def _build_app():
 
     cfg.validate()
 
-    # Библиотека MCP защищается от DNS-rebinding: принимает только те
-    # значения Host, что перечислены в TransportSecuritySettings. По
-    # умолчанию список пуст, поэтому сетевые запросы получают
-    # "421 Invalid Host header". Мы работаем в закрытой сети за токеном
-    # и IP-фильтром, поэтому эту проверку отключаем.
+    # Библиотека MCP защищается от DNS-rebinding и по умолчанию принимает
+    # только Host: localhost, отвечая "421 Invalid Host header" на сетевые
+    # запросы. Мы за токеном и IP-фильтром в закрытой сети - отключаем.
     try:
         from mcp.server.transport_security import TransportSecuritySettings
         mcp.settings.transport_security = TransportSecuritySettings(
@@ -325,16 +383,13 @@ def _build_app():
         )
         print("[ok] DNS-rebinding protection отключена (доступ по сети разрешён)")
     except Exception as e:
-        print(f"[warn] не удалось настроить transport_security: {e}")
+        print(f"[warn] transport_security: {e}")
 
     inner = mcp.streamable_http_app()
 
     class Auth(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
-            # OAuth-обнаружение: клиенты (например mcp-remote) сначала
-            # спрашивают /.well-known/... Если ответить 401, клиент решит,
-            # что нужен OAuth, и упадёт. Пропускаем без токена - там нет
-            # маршрутов, вернётся честный 404 = "OAuth не используется".
+            # OAuth-обнаружение: без 404 клиенты уходят в регистрацию и падают
             if request.url.path.startswith("/.well-known"):
                 return JSONResponse({"error": "no oauth"}, status_code=404)
 
@@ -343,17 +398,12 @@ def _build_app():
                 client = request.client.host if request.client else ""
                 if not any(client.startswith(p) for p in prefixes):
                     return JSONResponse({"error": "IP not allowed"}, status_code=403)
-            # Токен принимаем тремя способами - что удобнее клиенту:
-            #   1) заголовок X-Auth-Token  (Claude Code, наши скрипты)
-            #   2) заголовок Authorization: Bearer <token>
-            #   3) параметр в URL ?token=<token>  (Claude Desktop: там в форме
-            #      коннектора можно задать только ссылку, без заголовков)
+
             token = (request.headers.get("X-Auth-Token")
                      or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
                      or request.query_params.get("token", ""))
             if token != cfg.AUTH_TOKEN:
-                return JSONResponse({"error": "bad or missing token"},
-                                    status_code=401)
+                return JSONResponse({"error": "bad or missing token"}, status_code=401)
             return await call_next(request)
 
     app = Starlette(routes=inner.routes, lifespan=inner.router.lifespan_context)
@@ -364,7 +414,8 @@ def _build_app():
 if __name__ == "__main__":
     import uvicorn
     print(f"MCP 1c-base слушает http://{cfg.HOST}:{cfg.PORT}/mcp")
-    print(f"База: {cfg.REF} на {cfg.SRVR}")
+    print(f"База: {cfg.REF} на {cfg.SRVR}"
+          + (" [ТОЛЬКО ЧТЕНИЕ]" if getattr(cfg, "READONLY", False) else ""))
+    print(f"Лимиты: строк {MAX_ROWS}, символов {MAX_CHARS}")
     print("Авторизация: X-Auth-Token или Authorization: Bearer <token>")
-    print("Токен в URL поддерживается для совместимости, но не рекомендуется.")
-    uvicorn.run(_build_app(), host=cfg.HOST, port=cfg.PORT, log_level="info")
+    uvicorn.run(_build_app(), host=cfg.HOST, port=cfg.PORT, log_level="warning")

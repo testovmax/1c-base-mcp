@@ -49,7 +49,8 @@ cd 1c-base-mcp
 C:\Python312-32\python.exe -m pip install -r requirements-server.txt
 ```
 
-Задайте настройки в том же процессе, из которого будет запущен сервер:
+Скопируйте `.env.example` в `.env` и заполните секреты, либо задайте
+переменные в том же процессе, из которого будет запущен сервер:
 
 ```powershell
 $env:ONEC_SRVR = "localhost"
@@ -82,7 +83,7 @@ C:\Python312-32\python.exe .\on_server\mcp_base_server.py
 - `MCP_AUTH_TOKEN` — обязательный токен доступа;
 - `MCP_ALLOWED_IP_PREFIXES` — разрешённые префиксы IP через запятую;
 - `MCP_READONLY` — запрет записи и произвольного кода, по умолчанию `true`;
-- `MCP_MAX_ROWS` — максимальное число строк ответа, по умолчанию `200`;
+- `MCP_MAX_ROWS`, `MCP_MAX_ITEMS`, `MCP_MAX_CELL`, `MCP_MAX_CHARS` — лимиты ответа;
 - `MCP_RUNNER_EPF` — путь к обработке для `execute_code`.
 
 ## Проверка сервера
@@ -147,7 +148,8 @@ python -m pip install -r requirements-client.txt
 ├── requirements-client.txt
 ├── requirements-server.txt
 └── on_server/
-    ├── base_config.py             # настройки из переменных окружения
+    ├── Runner.epf                 # обработка для execute_code
+    ├── base_config.py             # настройки из переменных окружения / .env
     ├── check_mcp_base.py          # проверка MCP-рукопожатия
     ├── mcp_base_server.py         # MCP-сервер и инструменты 1С
     └── start-mcp-base.bat         # циклический запуск на Windows

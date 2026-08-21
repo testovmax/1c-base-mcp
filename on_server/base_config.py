@@ -5,11 +5,33 @@ base_config.py - настройки MCP-сервера работы с ДЕМО-
 Сервер запускается НА СЕРВЕРЕ 1С и отдаёт инструменты по сети.
 Разработчики подключаются по URL, у них ничего не ставится.
 
-Настройки и секреты читаются из переменных окружения. Указывай ТОЛЬКО
-базу-песочницу: при отключённом режиме только чтение агент может менять данные.
+Настройки и секреты читаются из переменных окружения или файла .env.
+Указывай ТОЛЬКО базу-песочницу: при отключённом режиме только чтение
+агент может менять данные.
 """
 
 import os
+from pathlib import Path
+
+
+def _load_env_file() -> None:
+    """Подхватываем .env рядом со скриптом или в корне репозитория."""
+    here = Path(__file__).resolve().parent
+    for path in (here / ".env", here.parent / ".env"):
+        if not path.is_file():
+            continue
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            os.environ.setdefault(key, value)
+        break
+
+
+_load_env_file()
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -58,10 +80,14 @@ ALLOWED_IP_PREFIXES = _env_list(
 )
 
 # -- Runner-обработка (нужна только для execute_code) -------------------------
-RUNNER_EPF = os.getenv("MCP_RUNNER_EPF", r"C:\1c-mcp\runner.epf")
+_DEFAULT_RUNNER = str(Path(__file__).resolve().parent / "Runner.epf")
+RUNNER_EPF = os.getenv("MCP_RUNNER_EPF", _DEFAULT_RUNNER)
 
 # -- Предохранители -----------------------------------------------------------
-MAX_ROWS = _env_int("MCP_MAX_ROWS", 200)
+MAX_ROWS = _env_int("MCP_MAX_ROWS", 50)
+MAX_ITEMS = _env_int("MCP_MAX_ITEMS", 40)
+MAX_CELL = _env_int("MCP_MAX_CELL", 60)
+MAX_CHARS = _env_int("MCP_MAX_CHARS", 4000)
 READONLY = _env_bool("MCP_READONLY", True)
 
 
